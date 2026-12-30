@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.api import fonts as fonts_api, pages, projects, settings as settings_api, tasks
+from app.api import fonts as fonts_api, maintenance as maintenance_api, pages, projects, search as search_api, settings as settings_api, tasks
 from app.api.deps import worker
 from app.config import enforce_e_drive_caches, settings
 from app.db.database import init_db
@@ -36,9 +36,11 @@ app.add_middleware(
 
 app.include_router(projects.router)
 app.include_router(pages.router)
+app.include_router(search_api.router)
 app.include_router(tasks.router)
 app.include_router(settings_api.router)
 app.include_router(fonts_api.router)
+app.include_router(maintenance_api.router)
 
 
 @app.get("/api/health")

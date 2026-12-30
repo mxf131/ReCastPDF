@@ -17,7 +17,14 @@ from app.vision.train_font_classifier import train_font_classifier
 router = APIRouter(prefix="/api/fonts", tags=["fonts"])
 
 _retrain_lock = threading.Lock()
-_retrain_state: dict = {"running": False, "last_result": None, "last_error": None}
+_retrain_state: dict = {
+    "running": False,
+    "epoch": 0,
+    "total_epochs": 0,
+    "current_metrics": {},
+    "last_result": None,
+    "last_error": None,
+}
 
 
 @router.get("")
@@ -31,6 +38,9 @@ def get_fonts_info(db: Session = Depends(get_db)):
         "classifier": {
             **font_classifier.get_status(),
             "retraining": _retrain_state["running"],
+            "epoch": _retrain_state["epoch"],
+            "total_epochs": _retrain_state["total_epochs"],
+            "current_metrics": _retrain_state["current_metrics"],
             "last_error": _retrain_state["last_error"],
         },
     }
@@ -76,11 +86,23 @@ def trigger_classifier_retrain(epochs: int = 16, samples_per_class: int = 1600):
         if _retrain_state["running"]:
             return {"started": False, "message": "字体分类器正在训练中"}
         _retrain_state["running"] = True
+        _retrain_state["epoch"] = 0
+        _retrain_state["total_epochs"] = epochs
+        _retrain_state["current_metrics"] = {}
         _retrain_state["last_error"] = None
+
+    def _on_progress(epoch: int, total: int, metrics: dict) -> None:
+        _retrain_state["epoch"] = epoch
+        _retrain_state["total_epochs"] = total
+        _retrain_state["current_metrics"] = metrics
 
     def _run():
         try:
-            res = train_font_classifier(epochs=epochs, samples_per_class=samples_per_class)
+            res = train_font_classifier(
+                epochs=epochs,
+                samples_per_class=samples_per_class,
+                progress_cb=_on_progress,
+            )
             _retrain_state["last_result"] = res
         except Exception as exc:
             _retrain_state["last_error"] = str(exc)

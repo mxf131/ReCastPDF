@@ -19,15 +19,21 @@ from app.models.ir import (
     BlockIR,
     BlockType,
     FontSlot,
+    LineIR,
     PageIR,
     PreprocessOptions,
     StandardMeta,
+    TableCell,
+    TableData,
+    TextStyle,
 )
-from app.parsers.base import RawParsedPage
+from app.parsers.base import RawParsedPage, get_parser
 from app.pipeline.anomaly import detect_page_anomalies
 from app.pipeline.figures import extract_figure_assets
 from app.pipeline.gbt_structurer import normalize_formula, parse_html_table, structure_parsed_page
 from app.pipeline.line_analyzer import split_inline_spans
+from app.pipeline.math_cleaner import sanitize_latex_for_mitex
+from app.pipeline.preprocess import preprocess_single_image, rotate_image_90
 from app.renderer.compiler import (
     compile_single_page_with_convergence,
     compute_overlay_alignment_score,
@@ -97,14 +103,23 @@ def update_page_ir(
         raise HTTPException(status_code=404, detail="项目不存在")
     updated.page_index = page_index
 
-    # Re-parse table HTML if user edited HTML directly
+    # Re-parse table HTML, sanitize formulas, and rebuild cleared inline spans to preserve CJK/Latin & inline math
     for blk in updated.blocks:
         if blk.type == BlockType.TABLE and blk.table and blk.table.html and not blk.table.rows:
             blk.table = parse_html_table(blk.table.html, caption=blk.table.caption, notes=blk.table.notes)
         elif blk.type == BlockType.FORMULA and blk.text:
             norm, fkind = normalize_formula(blk.text)
-            blk.text = norm
+            blk.text = sanitize_latex_for_mitex(norm)
             blk.formula_kind = fkind  # type: ignore[arg-type]
+        elif blk.type not in (BlockType.TABLE, BlockType.FIGURE, BlockType.HEADER_FOOTER):
+            if blk.render_flow == "line_locked" and blk.lines:
+                if len(blk.lines) == 1 and blk.text and blk.lines[0].text != blk.text:
+                    blk.lines[0].text = blk.text
+                    blk.lines[0].spans = []
+                for ln in blk.lines:
+                    if ln.text and not ln.spans:
+                        base_col = None if ln.style.color_hex == "#000000" else ln.style.color_hex
+                        ln.spans = split_inline_spans(ln.text, base_color=base_col)
 
     meta = parse_json_model(StandardMeta, proj.meta_json)
     updated.anomalies = detect_page_anomalies(updated, meta)
@@ -183,6 +198,21 @@ def get_page_preview_png(
         raise HTTPException(status_code=404, detail="页面 IR 不存在")
 
     preview_pdf_path = project_store.page_preview_pdf_path(project_id, page_index)
+    preview_png_path = project_store.page_preview_png_path(project_id, page_index, width=width)
+    score_path = project_store.page_preview_score_path(project_id, page_index)
+
+    if not refresh and preview_pdf_path.exists() and preview_png_path.exists():
+        cached_score = score_path.read_text(encoding="utf-8").strip() if score_path.exists() else ""
+        return Response(
+            content=preview_png_path.read_bytes(),
+            media_type="image/png",
+            headers={
+                "X-PDF2R-Alignment-Score": cached_score,
+                "X-PDF2R-Cache": "hit",
+                "Cache-Control": "no-store",
+            },
+        )
+
     if not preview_pdf_path.exists() or refresh:
         meta = parse_json_model(StandardMeta, proj.meta_json)
         slot_mapping = font_manager.load_slot_mapping(db)
@@ -196,6 +226,8 @@ def get_page_preview_png(
 
     pdf_bytes = preview_pdf_path.read_bytes()
     png_bytes = render_pdf_bytes_to_png(pdf_bytes, target_width=width)
+    preview_png_path.parent.mkdir(parents=True, exist_ok=True)
+    preview_png_path.write_bytes(png_bytes)
 
     align_score = ""
     clean_img_path = project_store.page_clean_image_path(project_id, page_index)
@@ -203,12 +235,14 @@ def get_page_preview_png(
         clean_bgr = cv2.imread(str(clean_img_path))
         if clean_bgr is not None:
             align_score = f"{compute_overlay_alignment_score(clean_bgr, png_bytes):.3f}"
+            score_path.write_text(align_score, encoding="utf-8")
 
     return Response(
         content=png_bytes,
         media_type="image/png",
         headers={
             "X-PDF2R-Alignment-Score": align_score,
+            "X-PDF2R-Cache": "miss",
             "Cache-Control": "no-store",
         },
     )
@@ -397,3 +431,263 @@ def reextract_figure_asset(
     project_store.invalidate_preview(project_id, page_index)
     _sync_page_record(db, project_id, page_ir)
     return {"page": page_ir.model_dump(), "block": blk.model_dump()}
+
+
+class CreateBlockRequest(BaseModel):
+    type: BlockType = BlockType.PARAGRAPH
+    bbox: BBox
+    text: str = ""
+    caption: str = ""
+    heading_level: Optional[int] = None
+    auto_vectorize: bool = False
+
+
+@router.post("/{page_index}/blocks")
+def create_offline_block(
+    project_id: str,
+    page_index: int,
+    req: CreateBlockRequest,
+    db: Session = Depends(get_db),
+):
+    """Create a new block offline (text, heading, formula, code, table, or direct cropped figure)."""
+    proj = db.get(ProjectRecord, project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    page_ir = project_store.load_page_ir(project_id, page_index)
+    if not page_ir:
+        raise HTTPException(status_code=404, detail="页面 IR 不存在")
+
+    meta = parse_json_model(StandardMeta, proj.meta_json)
+    bid = f"p{page_index:04d}_m{uuid.uuid4().hex[:6]}"
+    pdir = project_store.project_dir(project_id)
+
+    new_blk = BlockIR(
+        id=bid,
+        type=req.type,
+        bbox=req.bbox,
+        order=len(page_ir.blocks),
+        text=req.text,
+        source="manual",
+        confidence=1.0,
+    )
+
+    if req.type == BlockType.FIGURE:
+        raw_bgr = cv2.imread(str(project_store.page_raw_image_path(project_id, page_index)))
+        clean_bgr = cv2.imread(str(project_store.page_clean_image_path(project_id, page_index)))
+        if clean_bgr is None:
+            raise HTTPException(status_code=404, detail="页面图像不存在")
+        if raw_bgr is None:
+            raw_bgr = clean_bgr
+        cap = req.caption or req.text
+        new_blk.text = cap
+        new_blk.figure = extract_figure_assets(
+            raw_page_bgr=raw_bgr,
+            clean_page_bgr=clean_bgr,
+            bbox=req.bbox,
+            figures_dir=project_store.figures_dir(project_id),
+            project_dir=pdir,
+            fig_id=f"p{page_index:04d}_{bid}",
+            caption=cap,
+            auto_vectorize=req.auto_vectorize,
+        )
+    elif req.type == BlockType.FORMULA:
+        norm, fkind = normalize_formula(req.text or "a + b = c")
+        new_blk.text = sanitize_latex_for_mitex(norm)
+        new_blk.formula_kind = fkind  # type: ignore[arg-type]
+    elif req.type == BlockType.TABLE:
+        if req.text and "<table" in req.text.lower():
+            new_blk.table = parse_html_table(req.text, caption=req.caption)
+        else:
+            new_blk.table = TableData(
+                caption=req.caption,
+                col_widths=[0.5, 0.5],
+                rows=[
+                    [TableCell(text="列 1", is_header=True, align="center"), TableCell(text="列 2", is_header=True, align="center")],
+                    [TableCell(text=""), TableCell(text="")],
+                ],
+            )
+    else:
+        default_slot = FontSlot.SONGTI
+        default_bold = False
+        default_pt = 10.5
+        if req.type == BlockType.HEADING:
+            default_slot = FontSlot.HEITI
+            default_bold = True
+            default_pt = 12.0
+            new_blk.heading_level = req.heading_level or 1
+        elif req.type == BlockType.CODE:
+            default_slot = FontSlot.MONO
+            default_pt = 9.0
+        elif req.type == BlockType.FOOTNOTE:
+            default_pt = 8.5
+
+        style = TextStyle(font_slot=default_slot, font_size_pt=default_pt, bold=default_bold)
+        new_blk.style = style
+        txt = req.text or ("新章节标题" if req.type == BlockType.HEADING else "新文本内容")
+        new_blk.text = txt
+        new_blk.lines = [
+            LineIR(
+                id=f"{bid}_l00",
+                bbox=req.bbox,
+                text=txt,
+                spans=split_inline_spans(txt),
+                style=style.model_copy(deep=True),
+            )
+        ]
+
+    page_ir.blocks.append(new_blk)
+    # Re-index order smoothly by vertical coordinate while keeping explicit ordering stable
+    page_ir.blocks.sort(key=lambda b: (round(b.bbox.y0, 3), round(b.bbox.x0, 3)))
+    for i, b in enumerate(page_ir.blocks):
+        b.order = i
+
+    page_ir.anomalies = detect_page_anomalies(page_ir, meta)
+    if page_ir.status == "parsed":
+        page_ir.status = "reviewed"
+    project_store.save_page_ir(project_id, page_ir)
+    project_store.invalidate_preview(project_id, page_index)
+    _sync_page_record(db, project_id, page_ir)
+    return {"page": page_ir.model_dump(), "block": new_blk.model_dump()}
+
+
+class RepreprocessRequest(BaseModel):
+    deskew: Optional[bool] = None
+    crop_black_borders: Optional[bool] = None
+    remove_gray_watermark: Optional[bool] = None
+    remove_red_stamp: Optional[bool] = None
+    photo_enhance: Optional[bool] = None
+    rotate_deg: Literal[0, 90, 180, 270] = 0
+    auto_reparse: bool = False
+    effort: Literal["flash", "medium", "high", "xhigh"] = "high"
+
+
+@router.post("/{page_index}/repreprocess")
+def repreprocess_single_page(
+    project_id: str,
+    page_index: int,
+    req: RepreprocessRequest,
+    db: Session = Depends(get_db),
+):
+    """Re-run scan preprocessing (and optional 90/180/270 rotation & local re-parse) on one page."""
+    proj = db.get(ProjectRecord, project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    page_ir = project_store.load_page_ir(project_id, page_index)
+    if not page_ir:
+        raise HTTPException(status_code=404, detail="页面 IR 不存在")
+
+    raw_path = project_store.page_raw_image_path(project_id, page_index)
+    clean_path = project_store.page_clean_image_path(project_id, page_index)
+    if not raw_path.exists():
+        raise HTTPException(status_code=404, detail="原始页面图像不存在")
+
+    raw_bgr = cv2.imread(str(raw_path))
+    if raw_bgr is None:
+        raise HTTPException(status_code=500, detail="读取原始页面图像失败")
+
+    if req.rotate_deg:
+        raw_bgr = rotate_image_90(raw_bgr, req.rotate_deg)
+        cv2.imwrite(str(raw_path), raw_bgr)
+
+    base_opts = parse_json_model(PreprocessOptions, proj.preprocess_options_json)
+    patch = {
+        k: v
+        for k, v in (
+            ("deskew", req.deskew),
+            ("crop_black_borders", req.crop_black_borders),
+            ("remove_gray_watermark", req.remove_gray_watermark),
+            ("remove_red_stamp", req.remove_red_stamp),
+            ("photo_enhance", req.photo_enhance),
+        )
+        if v is not None
+    }
+    page_opts = base_opts.model_copy(update=patch)
+    clean_bgr, skew_angle = preprocess_single_image(raw_bgr, page_opts)
+    cv2.imwrite(str(clean_path), clean_bgr)
+
+    h_px, w_px = clean_bgr.shape[:2]
+    page_ir.width_px = w_px
+    page_ir.height_px = h_px
+
+    if req.auto_reparse:
+        meta = parse_json_model(StandardMeta, proj.meta_json)
+        pdir = project_store.project_dir(project_id)
+        parser_kwargs = {"backend": req.effort} if proj.parser_name == "mineru" else {}
+        parser = get_parser(proj.parser_name, **parser_kwargs)
+        work_dir = project_store.work_dir(project_id) / f"reparse_p{page_index:04d}_{req.effort}"
+        raw_pages = parser.parse_pages([clean_path], work_dir, page_indices=[page_index])
+        if raw_pages:
+            page_ir, updated_meta = structure_parsed_page(
+                raw_page=raw_pages[0],
+                source_pdf_page=page_ir.source_pdf_page,
+                split_side=page_ir.split_side,
+                raw_image_path=raw_path,
+                clean_image_path=clean_path,
+                project_dir=pdir,
+                doc_meta=meta,
+                auto_vectorize_line_art=base_opts.auto_vectorize_line_art,
+                document_profile=base_opts.document_profile,
+            )
+            page_ir.anomalies = detect_page_anomalies(page_ir, updated_meta)
+            project_store.save_meta(project_id, updated_meta)
+            proj.meta_json = updated_meta.model_dump_json()
+
+    project_store.save_page_ir(project_id, page_ir)
+    project_store.invalidate_preview(project_id, page_index)
+    _sync_page_record(db, project_id, page_ir)
+    return {"page": page_ir.model_dump(), "skew_angle": round(skew_angle, 2)}
+
+
+class ReparsePageRequest(BaseModel):
+    effort: Literal["flash", "medium", "high", "xhigh"] = "xhigh"
+
+
+@router.post("/{page_index}/reparse")
+def reparse_single_page_local(
+    project_id: str,
+    page_index: int,
+    req: ReparsePageRequest,
+    db: Session = Depends(get_db),
+):
+    """Re-parse a single page locally (e.g. upgrading from high -> xhigh MinerU2.5-Pro without API cost)."""
+    proj = db.get(ProjectRecord, project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    page_ir = project_store.load_page_ir(project_id, page_index)
+    if not page_ir:
+        raise HTTPException(status_code=404, detail="页面 IR 不存在")
+
+    raw_path = project_store.page_raw_image_path(project_id, page_index)
+    clean_path = project_store.page_clean_image_path(project_id, page_index)
+    if not clean_path.exists():
+        raise HTTPException(status_code=404, detail="页面清洗图不存在")
+
+    opts = parse_json_model(PreprocessOptions, proj.preprocess_options_json)
+    meta = parse_json_model(StandardMeta, proj.meta_json)
+    pdir = project_store.project_dir(project_id)
+
+    parser_kwargs = {"backend": req.effort} if proj.parser_name == "mineru" else {}
+    parser = get_parser(proj.parser_name, **parser_kwargs)
+    work_dir = project_store.work_dir(project_id) / f"reparse_p{page_index:04d}_{req.effort}"
+    raw_pages = parser.parse_pages([clean_path], work_dir, page_indices=[page_index])
+    if not raw_pages:
+        raise HTTPException(status_code=500, detail="本地重解析未返回页面结果")
+
+    new_ir, updated_meta = structure_parsed_page(
+        raw_page=raw_pages[0],
+        source_pdf_page=page_ir.source_pdf_page,
+        split_side=page_ir.split_side,
+        raw_image_path=raw_path,
+        clean_image_path=clean_path,
+        project_dir=pdir,
+        doc_meta=meta,
+        auto_vectorize_line_art=opts.auto_vectorize_line_art,
+        document_profile=opts.document_profile,
+    )
+    new_ir.anomalies = detect_page_anomalies(new_ir, updated_meta)
+    project_store.save_page_ir(project_id, new_ir)
+    project_store.save_meta(project_id, updated_meta)
+    project_store.invalidate_preview(project_id, page_index)
+    proj.meta_json = updated_meta.model_dump_json()
+    _sync_page_record(db, project_id, new_ir)
+    return {"page": new_ir.model_dump(), "effort": req.effort}
