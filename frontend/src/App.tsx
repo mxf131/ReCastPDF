@@ -22,8 +22,8 @@ export const App: React.FC = () => {
     <div className="app-shell">
       <header className="topbar">
         <div className="topbar-brand" onClick={() => setActiveProjectId(null)}>
-          <span className="brand-pill">PDF2R</span>
-          <span>扫描版国家标准高清矢量重构工作台</span>
+          <span className="brand-pill">ReCastPDF</span>
+          <span>扫描版标准与文档高清矢量重铸工作台</span>
         </div>
 
         <div className="topbar-right">

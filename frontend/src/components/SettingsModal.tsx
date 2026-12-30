@@ -267,7 +267,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div className="card" style={{ padding: 12 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-                <strong>自定义印刷字库（E:\work\PDF2R\data\fonts）</strong>
+                <strong>自定义印刷字库（data/fonts）</strong>
                 <div>
                   <input
                     ref={fontInputRef}

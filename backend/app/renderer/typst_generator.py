@@ -748,7 +748,7 @@ def generate_full_document_source(
     inline_map = per_page_inline_math or {}
     mapping = slot_mapping or FontSlotMapping()
 
-    doc_title = escape_typst_string(f"{meta.standard_code} {meta.title_cn}".strip() or "PDF2R Standard")
+    doc_title = escape_typst_string(f"{meta.standard_code} {meta.title_cn}".strip() or "ReCastPDF Document")
     header_meta = f'#set document(title: "{doc_title}")\n'
 
     fragments: list[str] = []

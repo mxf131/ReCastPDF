@@ -1,4 +1,4 @@
-"""FastAPI application entrypoint for PDF2R Workbench."""
+"""FastAPI application entrypoint for ReCastPDF Workbench."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ async def lifespan(_app: FastAPI):
     worker.shutdown()
 
 
-app = FastAPI(title="PDF2R — 扫描国标高清矢量重构工作台", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="ReCastPDF — 扫描 PDF 高清矢量重铸工作台", version="0.2.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,

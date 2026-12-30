@@ -27,30 +27,30 @@ if (-not (Test-Path "$VenvDir\Scripts\python.exe")) {
     if (-not (Test-Path $AnacondaPy)) {
         throw "Python 3.12 not found at $AnacondaPy. Please set path to a Python 3.12 executable."
     }
-    Write-Host "[PDF2R] Creating Python 3.12 venv at $VenvDir ..."
+    Write-Host "[ReCastPDF] Creating Python 3.12 venv at $VenvDir ..."
     & $AnacondaPy -m venv $VenvDir
 }
 
 $Py = "$VenvDir\Scripts\python.exe"
 $Pip = "$VenvDir\Scripts\pip.exe"
 
-Write-Host "[PDF2R] Upgrading pip..."
+Write-Host "[ReCastPDF] Upgrading pip..."
 & $Py -m pip install --upgrade pip
 
-Write-Host "[PDF2R] Installing core backend dependencies..."
+Write-Host "[ReCastPDF] Installing core backend dependencies..."
 & $Pip install -e "$Root\backend[dev]"
 
-Write-Host "[PDF2R] Installing PyTorch CUDA 12.8+ for RTX 5070 (sm_120)..."
+Write-Host "[ReCastPDF] Installing PyTorch CUDA 12.8+ for RTX 5070 (sm_120)..."
 & $Pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 
-Write-Host "[PDF2R] Installing MinerU 2.5 (with transformers VLM utils)..."
+Write-Host "[ReCastPDF] Installing MinerU 2.5 (with transformers VLM utils)..."
 & $Pip install -U "mineru[core]" "mineru-vl-utils[transformers]"
 
 if (Test-Path "$Root\frontend\package.json") {
-    Write-Host "[PDF2R] Installing frontend dependencies..."
+    Write-Host "[ReCastPDF] Installing frontend dependencies..."
     Push-Location "$Root\frontend"
     npm install
     Pop-Location
 }
 
-Write-Host "[PDF2R] Environment setup complete!"
+Write-Host "[ReCastPDF] Environment setup complete!"

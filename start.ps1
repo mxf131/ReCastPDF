@@ -29,13 +29,13 @@ $Url = "http://127.0.0.1:$Port"
 # Build frontend automatically if dist is missing
 $DistIndex = Join-Path $Root "frontend\dist\index.html"
 if (-not (Test-Path $DistIndex) -and (Test-Path "$Root\frontend\package.json")) {
-    Write-Host "[PDF2R] Building frontend bundle..."
+    Write-Host "[ReCastPDF] Building frontend bundle..."
     Push-Location "$Root\frontend"
     npm run build
     Pop-Location
 }
 
-Write-Host "[PDF2R] Starting PDF2R Workbench at $Url ..."
+Write-Host "[ReCastPDF] Starting ReCastPDF Workbench at $Url ..."
 Start-Job -ScriptBlock {
     param($u)
     Start-Sleep -Seconds 2

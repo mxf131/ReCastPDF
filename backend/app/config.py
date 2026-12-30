@@ -1,4 +1,4 @@
-"""Global configuration and E-drive cache isolation for PDF2R."""
+"""Global configuration and E-drive cache isolation for ReCastPDF."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ enforce_e_drive_caches()
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="PDF2R_", extra="ignore")
 
-    app_name: str = "PDF2R"
+    app_name: str = "ReCastPDF"
     host: str = "127.0.0.1"
     port: int = 8765
 
