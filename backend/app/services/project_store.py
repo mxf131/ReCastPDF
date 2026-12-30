@@ -44,6 +44,12 @@ class ProjectStore:
     def page_preview_pdf_path(self, project_id: str, page_index: int) -> Path:
         return self.project_dir(project_id) / "preview" / f"page_{page_index:04d}.pdf"
 
+    def page_preview_png_path(self, project_id: str, page_index: int, width: int = 1240) -> Path:
+        return self.project_dir(project_id) / "preview" / f"page_{page_index:04d}_w{width}.png"
+
+    def page_preview_score_path(self, project_id: str, page_index: int) -> Path:
+        return self.project_dir(project_id) / "preview" / f"page_{page_index:04d}_score.txt"
+
     def figures_dir(self, project_id: str) -> Path:
         d = self.project_dir(project_id) / "figures"
         d.mkdir(parents=True, exist_ok=True)
@@ -120,9 +126,13 @@ class ProjectStore:
             shutil.rmtree(pdir, ignore_errors=True)
 
     def invalidate_preview(self, project_id: str, page_index: int) -> None:
-        p = self.page_preview_pdf_path(project_id, page_index)
-        if p.exists():
-            p.unlink(missing_ok=True)
+        preview_dir = self.project_dir(project_id) / "preview"
+        if not preview_dir.exists():
+            return
+        prefix = f"page_{page_index:04d}"
+        for pattern in (f"{prefix}.pdf", f"{prefix}_w*.png", f"{prefix}_score.txt"):
+            for p in preview_dir.glob(pattern):
+                p.unlink(missing_ok=True)
 
 
 def parse_json_model(model_cls, raw: str | None):

@@ -12,7 +12,7 @@ import random
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import cv2
 import numpy as np
@@ -252,6 +252,7 @@ def train_font_classifier(
     lr: float = 1.5e-3,
     output_path: Optional[Path] = None,
     custom_fonts_dir: Optional[Path] = None,
+    progress_cb: Optional[Callable[[int, int, dict], None]] = None,
 ) -> dict:
     """Train PrintedFontNet on GPU (RTX 5070) and atomically save checkpoint + metrics."""
     enforce_e_drive_caches()
@@ -308,15 +309,18 @@ def train_font_classifier(
         bold_acc = bold_ok / max(1, total)
         ital_acc = ital_ok / max(1, total)
         score = fam_acc * 0.6 + bold_acc * 0.2 + ital_acc * 0.2
+        epoch_metrics = {
+            "val_family_acc": round(fam_acc, 4),
+            "val_bold_acc": round(bold_acc, 4),
+            "val_italic_acc": round(ital_acc, 4),
+        }
         print(f"[Epoch {epoch:02d}/{epochs}] val_family={fam_acc:.4f} val_bold={bold_acc:.4f} val_italic={ital_acc:.4f}")
+        if progress_cb:
+            progress_cb(epoch, epochs, epoch_metrics)
         if score > best_score:
             best_score = score
             best_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
-            best_metrics = {
-                "val_family_acc": round(fam_acc, 4),
-                "val_bold_acc": round(bold_acc, 4),
-                "val_italic_acc": round(ital_acc, 4),
-            }
+            best_metrics = epoch_metrics
 
     dest = output_path or DEFAULT_MODEL_PATH
     dest.parent.mkdir(parents=True, exist_ok=True)
