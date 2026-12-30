@@ -275,8 +275,15 @@ def remove_gray_watermark(img_bgr: np.ndarray) -> np.ndarray:
     cleaned[mid] = 130.0 + (norm[mid] - 130.0) * (125.0 / 50.0)
     cleaned[light] = 255.0
 
-    # Strictly preserve original crisp dark strokes (< 100) so thin dashes & logos never wash out
+    # Protect thin printed horizontal strokes (em-dashes '——', underlines, fraction bars) whose anti-aliased gray is 110..190
+    v_bg = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 9)))
+    v_contrast = v_bg.astype(np.int16) - gray.astype(np.int16)
+    thin_h_cand = ((v_contrast >= 32) & (gray < 195)).astype(np.uint8) * 255
+    thin_h_mask = cv2.morphologyEx(thin_h_cand, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (10, 1))) > 0
+
+    # Strictly preserve original crisp dark strokes (< 100) and thin horizontal dashes so '——' never washes out
     cleaned = np.where(gray < 100, gray.astype(np.float32), cleaned)
+    cleaned = np.where(thin_h_mask, np.minimum(cleaned, gray.astype(np.float32) * 0.88), cleaned)
 
     cleaned_u8 = np.clip(cleaned, 0, 255).astype(np.uint8)
     out = cv2.cvtColor(cleaned_u8, cv2.COLOR_GRAY2BGR)
@@ -286,13 +293,108 @@ def remove_gray_watermark(img_bgr: np.ndarray) -> np.ndarray:
     return out
 
 
+def rotate_image_90(img_bgr: np.ndarray, degrees: int) -> np.ndarray:
+    """Rotate image cleanly by 0/90/180/270 degrees clockwise."""
+    deg = degrees % 360
+    if deg == 90:
+        return cv2.rotate(img_bgr, cv2.ROTATE_90_CLOCKWISE)
+    if deg == 180:
+        return cv2.rotate(img_bgr, cv2.ROTATE_180)
+    if deg == 270:
+        return cv2.rotate(img_bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    return img_bgr
+
+
+def _order_quad_points(pts: np.ndarray) -> np.ndarray:
+    rect = np.zeros((4, 2), dtype=np.float32)
+    s = pts.sum(axis=1)
+    rect[0] = pts[np.argmin(s)]
+    rect[2] = pts[np.argmax(s)]
+    diff = np.diff(pts, axis=1)
+    rect[1] = pts[np.argmin(diff)]
+    rect[3] = pts[np.argmax(diff)]
+    return rect
+
+
+def perspective_rectify(img_bgr: np.ndarray) -> np.ndarray:
+    """Auto-detect a tilted 4-corner photographed document sheet and flatten via perspective warp."""
+    h, w = img_bgr.shape[:2]
+    if h < 120 or w < 120:
+        return img_bgr
+
+    scale = min(1.0, 900.0 / float(max(h, w)))
+    small = cv2.resize(img_bgr, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    edges = cv2.Canny(blur, 50, 150)
+    edges = cv2.dilate(edges, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)), iterations=1)
+
+    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    sh, sw = small.shape[:2]
+    frame_area = float(sh * sw)
+    best_quad = None
+    best_area = 0.0
+
+    for cnt in sorted(contours, key=cv2.contourArea, reverse=True)[:8]:
+        area = cv2.contourArea(cnt)
+        if area < frame_area * 0.35 or area > frame_area * 0.94:
+            continue
+        peri = cv2.arcLength(cnt, True)
+        approx = cv2.approxPolyDP(cnt, 0.025 * peri, True)
+        if len(approx) == 4 and cv2.isContourConvex(approx):
+            best_quad = approx.reshape(4, 2).astype(np.float32) / scale
+            best_area = area
+            break
+
+    if best_quad is None or best_area <= 0.0:
+        return img_bgr
+
+    rect = _order_quad_points(best_quad)
+    tl, tr, br, bl = rect
+    # Skip if already nearly axis-aligned full frame
+    top_w = float(np.linalg.norm(tr - tl))
+    bot_w = float(np.linalg.norm(br - bl))
+    left_h = float(np.linalg.norm(bl - tl))
+    right_h = float(np.linalg.norm(br - tr))
+    dst_w = max(100, int(round(max(top_w, bot_w))))
+    dst_h = max(100, int(round(max(left_h, right_h))))
+    if dst_w < w * 0.45 or dst_h < h * 0.45:
+        return img_bgr
+
+    dst = np.array([[0, 0], [dst_w - 1, 0], [dst_w - 1, dst_h - 1], [0, dst_h - 1]], dtype=np.float32)
+    mat = cv2.getPerspectiveTransform(rect, dst)
+    return cv2.warpPerspective(img_bgr, mat, (dst_w, dst_h), flags=cv2.INTER_CUBIC, borderValue=(255, 255, 255))
+
+
+def remove_page_shadow(img_bgr: np.ndarray) -> np.ndarray:
+    """Normalize uneven smartphone/book-fold lighting shadows while preserving dark ink & color."""
+    lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    h, w = l_ch.shape[:2]
+    ds = cv2.resize(l_ch, (max(32, w // 6), max(32, h // 6)), interpolation=cv2.INTER_AREA)
+    k = max(15, (min(ds.shape[:2]) // 8) | 1)
+    bg_ds = cv2.morphologyEx(ds, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    bg_ds = cv2.GaussianBlur(bg_ds, (0, 0), 5.0)
+    bg = cv2.resize(bg_ds, (w, h), interpolation=cv2.INTER_LINEAR)
+    bg = np.maximum(bg.astype(np.float32), 110.0)
+    norm_l = np.clip(l_ch.astype(np.float32) * 255.0 / bg, 0, 255).astype(np.uint8)
+    # Protect crisp dark text strokes
+    norm_l = np.where(l_ch < 85, l_ch, norm_l)
+    merged = cv2.merge([norm_l, a_ch, b_ch])
+    return cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
+
+
 def preprocess_single_image(
     img_bgr: np.ndarray,
     options: PreprocessOptions,
 ) -> tuple[np.ndarray, float]:
-    """Run deskew, black-border crop, red-stamp removal, and gray-watermark removal."""
+    """Run optional photo rectify/shadow clean, border crop, deskew, red-stamp & gray-watermark removal."""
     work = img_bgr.copy()
     skew_angle = 0.0
+
+    if options.photo_enhance:
+        work = perspective_rectify(work)
+        work = remove_page_shadow(work)
 
     if options.crop_black_borders:
         work = crop_black_borders(work)

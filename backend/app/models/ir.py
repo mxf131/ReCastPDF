@@ -111,6 +111,9 @@ class PreprocessOptions(BaseModel):
     remove_gray_watermark: bool = True
     remove_red_stamp: bool = True
     auto_vectorize_line_art: bool = False
+    photo_enhance: bool = False
+    use_native_text_layer: bool = True
+    document_profile: Literal["cn_standard", "intl_standard", "general_doc"] = "cn_standard"
 
 
 class StandardMeta(BaseModel):
@@ -168,6 +171,7 @@ class TableData(BaseModel):
     style: Literal["grid", "three_line"] = "grid"
     col_widths: list[float] = Field(default_factory=list)
     row_heights_mm: list[float] = Field(default_factory=list)
+    grid_top_offset_mm: Optional[float] = None
     fallback_figure: Optional[FigureData] = None
     render_as_figure: bool = False
 

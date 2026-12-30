@@ -171,6 +171,12 @@ def segment_visual_lines(crop_bgr: np.ndarray) -> list[tuple[int, int, int, int]
 
     gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY) if crop_bgr.ndim == 3 else crop_bgr
     ink = (gray < 185).astype(np.uint8)
+    # Also retain faint thin horizontal dashes ('——') that may sit around gray 185..212
+    v_bg = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 9)))
+    dash_cand = (((v_bg.astype(np.int16) - gray.astype(np.int16)) >= 26) & (gray < 215)).astype(np.uint8) * 255
+    dash_ink = (cv2.morphologyEx(dash_cand, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (10, 1))) > 0).astype(np.uint8)
+    ink_with_dash = np.maximum(ink, dash_ink)
+
     row_counts = ink.sum(axis=1)
     min_row_ink = max(2, int(w * 0.004))
     active = row_counts >= min_row_ink
@@ -210,7 +216,7 @@ def segment_visual_lines(crop_bgr: np.ndarray) -> list[tuple[int, int, int, int]
 
     lines_px: list[tuple[int, int, int, int]] = []
     for y0, y1 in valid:
-        band_ink = ink[y0:y1, :]
+        band_ink = ink_with_dash[y0:y1, :]
         col_counts = band_ink.sum(axis=0)
         xs = np.where(col_counts >= 1)[0]
         if xs.size < 2:
@@ -356,16 +362,34 @@ def _infer_line_alignment(
     is_last_line: bool,
     total_lines: int,
     block_type: BlockType,
+    nx0: float = 0.0,
+    nx1: float = 1.0,
+    line_text: str = "",
 ) -> Literal["left", "center", "right", "justify"]:
     if block_w <= 0:
         return "left"
+
+    # List/dash/bullet lines and short left-margin clause numbers are always left-aligned
+    stripped = line_text.strip()
+    if stripped.startswith(("——", "—", "-", "–", "•", "·")):
+        return "left"
+
+    # For single-line blocks, infer center/right ONLY from page-level coordinates, never tight crop padding!
+    if total_lines <= 1:
+        mid_x = (nx0 + nx1) * 0.5
+        if nx0 >= 0.22 and nx1 <= 0.78 and abs(mid_x - 0.5) <= 0.04:
+            return "center"
+        if nx0 >= 0.52 and nx1 >= 0.80:
+            return "right"
+        return "left"
+
     left_gap = lx0 / float(block_w)
     right_gap = max(0, block_w - lx1) / float(block_w)
     width_ratio = (lx1 - lx0) / float(block_w)
 
     if width_ratio < 0.86 and left_gap > 0.08 and right_gap > 0.08 and abs(left_gap - right_gap) < 0.08:
         return "center"
-    if width_ratio < 0.85 and right_gap < 0.05 and left_gap > 0.18:
+    if width_ratio < 0.85 and right_gap < 0.05 and left_gap > 0.18 and nx0 >= 0.45:
         return "right"
     if total_lines >= 2 and not is_last_line and block_type == BlockType.PARAGRAPH and width_ratio >= 0.88:
         return "justify"
@@ -379,6 +403,86 @@ def _is_mostly_latin(text: str) -> bool:
     cjk = len(re.findall(r"[\u4e00-\u9fff]", clean))
     latin = len(re.findall(r"[A-Za-z0-9]", clean))
     return latin >= 4 and cjk == 0
+
+
+def _measure_dash_and_glyph_x0(
+    line_crop_bgr: np.ndarray,
+    bx0_px: int,
+    lx0_px: int,
+    page_w_px: int,
+) -> tuple[float, float]:
+    """Return (any_x0, glyph_x0) in normalized [0..1] page coordinates.
+
+    `any_x0` is the leftmost ink pixel including thin 1-3px horizontal dashes ('——').
+    `glyph_x0` is the leftmost full-height character column (vertical ink >= 6px).
+    """
+    if line_crop_bgr.size == 0 or page_w_px <= 0:
+        base = max(0.0, min(1.0, (bx0_px + lx0_px) / float(max(1, page_w_px))))
+        return base, base
+
+    gray = cv2.cvtColor(line_crop_bgr, cv2.COLOR_BGR2GRAY) if line_crop_bgr.ndim == 3 else line_crop_bgr
+    h = gray.shape[0]
+    col_ink = (gray < 200).sum(axis=0)
+    any_xs = np.where(col_ink >= 1)[0]
+    tall_thresh = max(5, min(9, int(h * 0.22)))
+    tall_xs = np.where(col_ink >= tall_thresh)[0]
+
+    any_x0 = (bx0_px + lx0_px + (int(any_xs[0]) if any_xs.size else 0)) / float(page_w_px)
+    glyph_x0 = (bx0_px + lx0_px + (int(tall_xs[0]) if tall_xs.size else (int(any_xs[0]) if any_xs.size else 0))) / float(page_w_px)
+    return max(0.0, min(1.0, any_x0)), max(0.0, min(1.0, glyph_x0))
+
+
+def _restore_wide_visual_gaps(line_crop_bgr: np.ndarray, text: str) -> str:
+    """Preserve genuine wide typographic gaps (e.g. 'GB/T 1002　家用...', '流体通路　fluid path') measured from scan pixels."""
+    if not text or " " not in text or line_crop_bgr.size == 0:
+        return text
+    gray = cv2.cvtColor(line_crop_bgr, cv2.COLOR_BGR2GRAY) if line_crop_bgr.ndim == 3 else line_crop_bgr
+    h, w = gray.shape[:2]
+    if h < 10 or w < 40:
+        return text
+
+    col_ink = (gray < 195).sum(axis=0)
+    active_xs = np.where(col_ink >= 2)[0]
+    if active_xs.size < 10:
+        return text
+
+    span_start = int(active_xs[0])
+    span_w = max(1, int(active_xs[-1]) - span_start)
+    # A wide typographic gap is at least ~0.85 * line_height pixels wide
+    min_gap_px = max(18, int(h * 0.85))
+    diffs = np.diff(active_xs)
+    gap_indices = np.where(diffs >= min_gap_px)[0]
+    if gap_indices.size == 0:
+        return text
+
+    # Map each visual gap center (normalized within line ink span) to nearest single ASCII space in text
+    vis_w_list = [_visual_char_width(ch) for ch in text]
+    total_vis = sum(vis_w_list) or 1.0
+    space_positions: list[tuple[int, float]] = []
+    acc = 0.0
+    for idx_ch, ch in enumerate(text):
+        if ch == " " and 0 < idx_ch < len(text) - 1:
+            space_positions.append((idx_ch, (acc + vis_w_list[idx_ch] * 0.5) / total_vis))
+        acc += vis_w_list[idx_ch]
+
+    if not space_positions:
+        return text
+
+    widen_indices: set[int] = set()
+    for gi in gap_indices:
+        gap_mid_px = (int(active_xs[gi]) + int(active_xs[gi + 1])) * 0.5
+        gap_rel = (gap_mid_px - span_start) / float(span_w)
+        best_pos, best_rel = min(space_positions, key=lambda sp: abs(sp[1] - gap_rel))
+        if abs(best_rel - gap_rel) <= 0.10:
+            widen_indices.add(best_pos)
+
+    if not widen_indices:
+        return text
+
+    chars = list(text)
+    for sp_idx in widen_indices:
+        chars[sp_idx] = "\u3000"
+    return "".join(chars)
 
 
 def analyze_page_lines(
@@ -433,12 +537,46 @@ def analyze_page_lines(
             if blk.type == BlockType.PARAGRAPH and pt > 16.0:
                 pt = 10.5
             color_hex = detect_line_text_color(lc_color)
-            align = _infer_line_alignment(lx0, lx1, bw, idx == len(vis_lines) - 1, len(vis_lines), blk.type)
-
             nx0 = max(0.0, min(1.0, (bx0 + lx0) / float(w_px)))
             ny0 = max(0.0, min(1.0, (by0 + ly0) / float(h_px)))
             nx1 = max(nx0 + 0.004, min(1.0, (bx0 + lx1) / float(w_px)))
             ny1 = max(ny0 + 0.004, min(1.0, (by0 + ly1) / float(h_px)))
+
+            # Pixel-truth anchoring against the original scan:
+            # Measure BOTH leftmost ink (including thin '——') and leftmost full-height glyph!
+            # - If OCR text HAS '——', anchor at leftmost dash ink so '——' covers the dash slot & text aligns on glyph_x0.
+            # - If OCR text has NO '——' even though a faint dash exists before glyph_x0, anchor directly at glyph_x0
+            #   so the characters sit 1:1 on top of the original scan's characters WITHOUT fabricating extra dashes!
+            raw_line_band = remove_red_stamp(raw_bgr[by0 + ly0 : by0 + ly1, bx0 : bx1]) if raw_bgr.shape[:2] == (h_px, w_px) else crop_meas[ly0:ly1, :]
+            any_x0, glyph_x0 = _measure_dash_and_glyph_x0(raw_line_band, bx0, 0, w_px)
+            em_ratio = ((pt / 72.0) * 25.4) / max(50.0, page.page_width_mm)
+            stripped_ltxt = ltxt.lstrip()
+
+            if (glyph_x0 - any_x0) >= max(0.015, em_ratio * 0.85):
+                if stripped_ltxt.startswith("——"):
+                    nx0 = any_x0
+                elif stripped_ltxt.startswith(("—", "–", "-")):
+                    nx0 = max(any_x0, glyph_x0 - em_ratio)
+                else:
+                    nx0 = glyph_x0
+            elif idx == 0 and stripped_ltxt.startswith(("——", "—", "–", "-", "•")) and (nx0 - blk.bbox.x0) >= 0.016:
+                nx0 = max(0.0, min(nx1 - 0.01, blk.bbox.x0 + 0.0045))
+
+            # Preserve genuine wide intra-line typographic gaps from the scan image (e.g. 'GB/T 1002　家用...')
+            if len(vis_lines) == 1 and blk.type in (BlockType.PARAGRAPH, BlockType.HEADING):
+                ltxt = _restore_wide_visual_gaps(lc_meas, ltxt)
+
+            align = _infer_line_alignment(
+                lx0,
+                lx1,
+                bw,
+                idx == len(vis_lines) - 1,
+                len(vis_lines),
+                blk.type,
+                nx0=nx0,
+                nx1=nx1,
+                line_text=ltxt,
+            )
 
             crop_idx = len(pending_crops)
             pending_crops.append(lc_meas)

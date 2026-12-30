@@ -90,6 +90,9 @@ def clean_inline_pseudo_math(text: str) -> str:
     # Normalize "0.5°C" or "温度/°C" or "45° C" -> native GB/T Celsius glyph "℃"
     out = re.sub(r"(\d)\s*°\s*C\b", r"\1 ℃", out)
     out = re.sub(r"°\s*C\b", "℃", out)
+    # Remove stray horizontal spaces immediately before full-width CJK punctuation or after CJK opening brackets
+    out = re.sub(r"[ \t]+([，。；：！？、）》】」』])", r"\1", out)
+    out = re.sub(r"([（《【「『])[ \t]+", r"\1", out)
     # Collapse excess horizontal spaces left by stripped inline math wrappers without destroying newlines
     out = re.sub(r"[ \t]{2,}", " ", out)
     return out

@@ -11,6 +11,7 @@ from app.models.ir import (
     BlockIR,
     BlockType,
     BorderStyle,
+    FontSlot,
     InlineSpanIR,
     LineIR,
     PageIR,
@@ -208,7 +209,12 @@ def _render_table_typst(
             f'    #text(font: {hei_tuple}, size: {profile.table_font_pt + 0.3:.1f}pt, weight: "bold")[{escape_typst_content(table.caption)}]'
         )
         lines.append("  ]")
-        lines.append("  #v(2.5pt)")
+        if use_cell_borders and table.grid_top_offset_mm is not None and table.grid_top_offset_mm > 4.5:
+            # Anchor table grid to exact original scan y-offset below caption (~3.6mm caption line height)
+            gap_mm = max(0.8, min(14.0, table.grid_top_offset_mm - 3.6))
+            lines.append(f"  #v({gap_mm:.2f}mm)")
+        else:
+            lines.append("  #v(2.5pt)")
 
     if table.rows:
         # Use measured column widths when available
@@ -324,12 +330,48 @@ def _render_facsimile_page_body(
         "#set par(first-line-indent: 0pt, leading: 0.55em)",
     ]
 
-    # 1. Normalized clean running header & footer
+    # 1. Running header & footer locked to exact original scan coordinates when detected
     if page.show_header_footer:
         std_code = escape_typst_string(meta.standard_code)
         pnum = escape_typst_string(page.display_page_num or str(page.page_index + 1))
         odd_b = "true" if is_odd else "false"
-        lines.append(f'#place-facsimile-header-footer({W:.2f}mm, {H:.2f}mm, "{std_code}", "{pnum}", {odd_b})')
+
+        hf_blocks = [b for b in page.blocks if b.type == BlockType.HEADER_FOOTER]
+        top_hf = next((b for b in hf_blocks if b.bbox.y0 < 0.16), None)
+        bot_hf = next((b for b in hf_blocks if b.bbox.y0 > 0.84), None)
+
+        if top_hf is not None or bot_hf is not None:
+            if std_code:
+                if top_hf is not None:
+                    hx_mm = top_hf.bbox.x0 * W
+                    hy_mm = top_hf.bbox.y0 * H
+                    hw_mm = max(25.0, top_hf.bbox.width * W + 4.0)
+                    h_align = "right" if is_odd else "left"
+                    # For right-aligned odd header, anchor right edge x1 to original scan right edge
+                    if is_odd:
+                        hx_mm = max(0.0, top_hf.bbox.x1 * W - hw_mm)
+                    lines.append(
+                        f'#place(top + left, dx: {hx_mm:.2f}mm, dy: {hy_mm:.2f}mm)['
+                        f'#box(width: {hw_mm:.2f}mm)[#align({h_align})[#text(font: gbt-hei-font, size: 9pt, fill: luma(20))[#strong[{escape_typst_content(meta.standard_code)}]]]]]'
+                    )
+                else:
+                    lines.append(f'#place-facsimile-header-footer({W:.2f}mm, {H:.2f}mm, "{std_code}", "", {odd_b})')
+            if pnum:
+                if bot_hf is not None:
+                    fx_mm = bot_hf.bbox.x0 * W
+                    fy_mm = bot_hf.bbox.y0 * H
+                    fw_mm = max(12.0, bot_hf.bbox.width * W + 6.0)
+                    f_align = "right" if is_odd else "left"
+                    if is_odd:
+                        fx_mm = max(0.0, bot_hf.bbox.x1 * W - fw_mm)
+                    lines.append(
+                        f'#place(top + left, dx: {fx_mm:.2f}mm, dy: {fy_mm:.2f}mm)['
+                        f'#box(width: {fw_mm:.2f}mm)[#align({f_align})[#text(font: gbt-body-font, size: 9pt, fill: luma(25))[{escape_typst_content(page.display_page_num or str(page.page_index + 1))}]]]]'
+                    )
+                else:
+                    lines.append(f'#place-facsimile-header-footer({W:.2f}mm, {H:.2f}mm, "", "{pnum}", {odd_b})')
+        else:
+            lines.append(f'#place-facsimile-header-footer({W:.2f}mm, {H:.2f}mm, "{std_code}", "{pnum}", {odd_b})')
 
     # 2. Non-table decorative vector graphics (drawn underneath text)
     for g in page.graphics:
@@ -705,9 +747,17 @@ def generate_page_fragment(
     return "\n".join(lines)
 
 
-def load_base_template_text() -> str:
+def load_base_template_text(slot_mapping: Optional[FontSlotMapping] = None) -> str:
     tpl_path = Path(__file__).resolve().parent / "templates" / "gbt_base.typ"
-    return tpl_path.read_text(encoding="utf-8")
+    text = tpl_path.read_text(encoding="utf-8")
+    if slot_mapping is not None:
+        body_chain = _typst_font_tuple(font_manager.resolve_typst_font_chain(FontSlot.SONGTI, None, slot_mapping, False))
+        hei_chain = _typst_font_tuple(font_manager.resolve_typst_font_chain(FontSlot.HEITI, None, slot_mapping, False))
+        code_chain = _typst_font_tuple(font_manager.resolve_typst_font_chain(FontSlot.MONO, None, slot_mapping, True))
+        text = re.sub(r"^#let gbt-body-font\s*=.*$", f"#let gbt-body-font = {body_chain}", text, count=1, flags=re.MULTILINE)
+        text = re.sub(r"^#let gbt-hei-font\s*=.*$", f"#let gbt-hei-font = {hei_chain}", text, count=1, flags=re.MULTILINE)
+        text = re.sub(r"^#let gbt-code-font\s*=.*$", f"#let gbt-code-font = {code_chain}", text, count=1, flags=re.MULTILINE)
+    return text
 
 
 def generate_single_page_document(
@@ -720,13 +770,14 @@ def generate_single_page_document(
     allow_inline_math: bool = True,
     force_fit_scale: Optional[float] = None,
 ) -> str:
-    base = load_base_template_text()
+    mapping = slot_mapping or FontSlotMapping()
+    base = load_base_template_text(mapping)
     frag = generate_page_fragment(
         page=page,
         meta=meta,
         project_dir=project_dir,
         profile=profile,
-        slot_mapping=slot_mapping,
+        slot_mapping=mapping,
         fallback_formula_ids=fallback_formula_ids,
         allow_inline_math=allow_inline_math,
         outlined_headings=True,
@@ -743,10 +794,10 @@ def generate_full_document_source(
     per_page_fallback_formulas: Optional[dict[int, set[str]]] = None,
     per_page_inline_math: Optional[dict[int, bool]] = None,
 ) -> str:
-    base = load_base_template_text()
+    mapping = slot_mapping or FontSlotMapping()
+    base = load_base_template_text(mapping)
     fb_map = per_page_fallback_formulas or {}
     inline_map = per_page_inline_math or {}
-    mapping = slot_mapping or FontSlotMapping()
 
     doc_title = escape_typst_string(f"{meta.standard_code} {meta.title_cn}".strip() or "ReCastPDF Document")
     header_meta = f'#set document(title: "{doc_title}")\n'

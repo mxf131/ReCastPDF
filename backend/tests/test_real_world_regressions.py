@@ -168,3 +168,99 @@ def test_odd_even_parity_kinsoku_and_style_harmonizer():
     assert harmonized.blocks[2].style.font_slot == FontSlot.SONGTI
     assert harmonized.blocks[2].style.font_size_pt == 10.5
     assert harmonized.blocks[2].style.bold is False
+
+
+def test_dash_list_alignment_single_line_align_and_column_rail_snapping(tmp_path: Path):
+    # Reproduces P4/P6/P11 real-world em-dash list pixel-truth anchoring (ZERO character fabrication!):
+    # Build a real 1000x1000 synthetic scan where ALL 3 list items have a thin 2px dash at x=155..190
+    # and full-height characters starting at x=192:
+    img = np.full((1000, 1000, 3), 255, dtype=np.uint8)
+    for y_row in (225, 245, 265):
+        # 2px thin horizontal dash from x=155..188 (gray=140)
+        img[y_row : y_row + 2, 155:188] = 140
+        # Full-height 14px tall characters from x=192..540 (black=20)
+        img[y_row - 7 : y_row + 7, 192:540] = 20
+    raw_path = tmp_path / "p_raw.png"
+    cv2.imwrite(str(raw_path), img)
+
+    # - item 1: OCR HAS '——', but pixel lx0 missed faint dash (0.192) -> MUST pull back to any_x0 (~0.155)!
+    # - item 2: OCR did NOT emit '——' (only characters) + wrong KaiTi + false align='right'
+    #           -> MUST NOT fabricate '——', AND MUST anchor text directly at glyph_x0 (~0.192) so characters align 1:1!
+    # - item 3: OCR emitted single '—' -> MUST NOT fabricate extra dash, anchor directly before glyph_x0!
+    # - item 4: standalone '* 3.3' clause heading missed by OCR title tagging -> bold Heiti heading, left-aligned!
+    i1 = BlockIR(
+        id="b1",
+        type=BlockType.PARAGRAPH,
+        bbox=BBox(x0=0.150, y0=0.215, x1=0.560, y1=0.235),
+        order=0,
+        text="——推荐在每次使用前检查设备；",
+        style=TextStyle(font_slot=FontSlot.SONGTI, font_size_pt=10.5),
+        lines=[LineIR(id="b1_l0", bbox=BBox(x0=0.1920, y0=0.217, x1=0.545, y1=0.234), text="——推荐在每次使用前检查设备；", style=TextStyle(font_slot=FontSlot.SONGTI, font_size_pt=10.5))],
+    )
+    i2 = BlockIR(
+        id="b2",
+        type=BlockType.PARAGRAPH,
+        bbox=BBox(x0=0.150, y0=0.235, x1=0.560, y1=0.255),
+        order=1,
+        text="如适用，有关加热源的陈述和警告；",
+        style=TextStyle(font_slot=FontSlot.KAITI, font_size_pt=10.5, align="right"),
+        lines=[LineIR(id="b2_l0", bbox=BBox(x0=0.1550, y0=0.237, x1=0.545, y1=0.254), text="如适用，有关加热源的陈述和警告；", style=TextStyle(font_slot=FontSlot.KAITI, font_size_pt=10.5, align="right"))],
+    )
+    i3 = BlockIR(
+        id="b3",
+        type=BlockType.PARAGRAPH,
+        bbox=BBox(x0=0.150, y0=0.255, x1=0.560, y1=0.275),
+        order=2,
+        text="—操作者进行的必要校准程序。",
+        style=TextStyle(font_slot=FontSlot.SONGTI, font_size_pt=10.5),
+        lines=[LineIR(id="b3_l0", bbox=BBox(x0=0.1550, y0=0.257, x1=0.545, y1=0.274), text="—操作者进行的必要校准程序。", style=TextStyle(font_slot=FontSlot.SONGTI, font_size_pt=10.5))],
+    )
+    h_star = BlockIR(
+        id="b4",
+        type=BlockType.PARAGRAPH,
+        bbox=BBox(x0=0.120, y0=0.310, x1=0.158, y1=0.326),
+        order=3,
+        text="* 3.3",
+        style=TextStyle(font_slot=FontSlot.SONGTI, font_size_pt=10.5),
+        lines=[LineIR(id="b4_l0", bbox=BBox(x0=0.124, y0=0.310, x1=0.156, y1=0.326), text="* 3.3", style=TextStyle(font_slot=FontSlot.SONGTI, font_size_pt=10.5, align="center"))],
+    )
+
+    p = PageIR(
+        page_index=5,
+        source_pdf_page=5,
+        raw_image_rel="p_raw.png",
+        layout_mode=PageLayoutMode.FACSIMILE,
+        blocks=[i1, i2, i3, h_star],
+    )
+    out = harmonize_document_styles([p], project_dir=tmp_path)[0]
+    b1, b2, b3, b4 = out.blocks
+
+    # Item 1 (has '——'): anchored at dash start (~0.155) so '——' sits on dash slot and text starts at 0.192
+    assert b1.lines[0].text.startswith("——")
+    assert 0.150 <= b1.lines[0].bbox.x0 <= 0.160
+
+    # Item 2 (no dash in OCR): MUST NOT fabricate '——', AND anchors text directly at glyph_x0 (~0.192)!
+    assert not b2.lines[0].text.startswith(("——", "—"))
+    assert 0.188 <= b2.lines[0].bbox.x0 <= 0.196
+    assert b2.lines[0].style.align == "left"
+    assert b2.style.font_slot == FontSlot.SONGTI
+
+    # Item 3 (single '—'): keeps exact OCR text without fabricating extra dashes, anchored 1em left of glyph_x0
+    assert b3.lines[0].text.startswith("—") and not b3.lines[0].text.startswith("——")
+    assert 0.170 <= b3.lines[0].bbox.x0 <= 0.182
+
+    # Standalone '* 3.3' upgraded to bold Heiti heading, left-aligned (not false center)
+    assert b4.type == BlockType.HEADING
+    assert b4.style.font_slot == FontSlot.HEITI
+    assert b4.style.bold is True
+    assert b4.lines[0].style.align == "left"
+
+    # Stray space before CJK full-width period/comma removed by math_cleaner
+    assert clean_inline_pseudo_math("维持 2 min 。不大于 2 ℃ ，见表 1 。") == "维持 2 min。不大于 2 ℃，见表 1。"
+
+    # Thin horizontal dash survives remove_gray_watermark without washing out to white
+    dash_img = np.full((200, 300, 3), 235, dtype=np.uint8)
+    dash_img[:, :150] = 205
+    dash_img[100:102, 40:80] = 152
+    cleaned_dash = remove_gray_watermark(dash_img)
+    assert float(cleaned_dash[100:102, 45:75].mean()) < 160.0, "Thin em-dash must not be washed out!"

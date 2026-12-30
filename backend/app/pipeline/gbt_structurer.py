@@ -33,6 +33,7 @@ from app.pipeline.figures import extract_figure_assets
 from app.pipeline.graphics_detector import detect_decorative_graphics
 from app.pipeline.line_analyzer import analyze_page_lines
 from app.pipeline.math_cleaner import clean_inline_pseudo_math, sanitize_latex_for_mitex
+from app.pipeline.reading_order import sort_blocks_reading_order
 from app.pipeline.table_geometry import analyze_table_geometry
 
 
@@ -71,7 +72,8 @@ BANNER_BY_PREFIX = {
 ROMAN_NUM_RE = re.compile(r"^[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩIVXLCDM]+$")
 ARABIC_NUM_RE = re.compile(r"^\d{1,4}$")
 
-CLAUSE_HEADING_RE = re.compile(r"^(\d+(?:\.\d+){0,4})\s+(.+)$")
+CLAUSE_HEADING_RE = re.compile(r"^(?:[*＊]\s*)?(\d+(?:\.\d+){0,4})\s+(.+)$")
+STANDALONE_CLAUSE_RE = re.compile(r"^(?:[*＊]\s*)?(\d+\.\d+(?:\.\d+){0,2})$")
 APPENDIX_HEADING_RE = re.compile(r"^(附录\s*[A-Z])(?:\s*[（(].*?[）)])?(.*)$")
 APPENDIX_SUB_RE = re.compile(r"^([A-Z]\.\d+(?:\.\d+){0,3})\s+(.+)$")
 SPECIAL_L1_TITLES = {"目次", "目录", "前言", "引言", "参考文献", "索引"}
@@ -287,6 +289,14 @@ def classify_heading(text: str, is_raw_title: bool) -> tuple[bool, Optional[int]
             return True, depth, m_app_sub.group(1)
         return False, None, None
 
+    m_standalone = STANDALONE_CLAUSE_RE.match(clean)
+    if m_standalone:
+        clause_no = m_standalone.group(1)
+        first_seg = int(clause_no.split(".")[0])
+        if 1 <= first_seg <= 50:
+            depth = min(4, clause_no.count(".") + 1)
+            return True, depth, clause_no
+
     m_clause = CLAUSE_HEADING_RE.match(clean)
     if m_clause and len(clean) < 85:
         clause_no = m_clause.group(1)
@@ -372,6 +382,33 @@ def _extract_uncovered_back_cover_regions(
     return sorted(regions, key=lambda b: (b.y0, b.x0))
 
 
+INTL_STANDARD_CODE_RE = re.compile(
+    r"\b((?:ISO/IEC|ISO|IEC|IEEE|ASTM|EN|DIN|BS|JIS|ANSI|ITU-[A-Z])\s*[A-Z0-9.\-]+(?::\d{4}|-\d{4})?)\b"
+)
+
+
+def extract_intl_cover_metadata(raw_blocks: list[RawBlock], existing: Optional[StandardMeta] = None) -> tuple[bool, StandardMeta]:
+    """Detect international standard (ISO/IEC/ASTM/IEEE) cover metadata without forcing Chinese GB banner."""
+    meta = existing.model_copy(deep=True) if existing else StandardMeta()
+    full_text = "\n".join(b.text for b in raw_blocks if b.text)
+    if not full_text.strip():
+        return False, meta
+    m_code = INTL_STANDARD_CODE_RE.search(full_text)
+    has_intl_kw = any(k in full_text.upper() for k in ("INTERNATIONAL STANDARD", "TECHNICAL SPECIFICATION", "ISO", "IEC", "ASTM", "IEEE"))
+    if not (m_code and has_intl_kw):
+        return False, meta
+    meta.standard_code = m_code.group(1).strip()
+    meta.standard_kind = meta.standard_code.split()[0]
+    meta.banner_title = "INTERNATIONAL STANDARD"
+    meta.issuing_body = meta.standard_kind
+    lines = [b.text.strip() for b in sorted(raw_blocks, key=lambda x: x.bbox.y0) if b.text.strip()]
+    mid = [t for t in lines if len(t) >= 8 and meta.standard_code not in t and "INTERNATIONAL STANDARD" not in t.upper()]
+    if mid:
+        meta.title_en = mid[0]
+        meta.title_cn = mid[0]
+    return True, meta
+
+
 def structure_parsed_page(
     raw_page: RawParsedPage,
     source_pdf_page: int,
@@ -381,6 +418,7 @@ def structure_parsed_page(
     project_dir: Path,
     doc_meta: StandardMeta,
     auto_vectorize_line_art: bool = True,
+    document_profile: str = "cn_standard",
 ) -> tuple[PageIR, StandardMeta]:
     """Build a structured PageIR from a RawParsedPage and extract figure assets."""
     clean_bgr = cv2.imread(str(clean_image_path))
@@ -394,18 +432,24 @@ def structure_parsed_page(
     is_cover = False
     is_back_cover = False
     updated_meta = doc_meta
-    if raw_page.page_index == 0:
-        is_cover, updated_meta = extract_cover_metadata(raw_page.blocks, doc_meta)
-    else:
-        is_back_cover = _detect_back_cover(raw_page)
+    if document_profile == "cn_standard":
+        if raw_page.page_index == 0:
+            is_cover, updated_meta = extract_cover_metadata(raw_page.blocks, doc_meta)
+        else:
+            is_back_cover = _detect_back_cover(raw_page)
+    elif document_profile == "intl_standard":
+        if raw_page.page_index == 0:
+            _is_intl_cov, updated_meta = extract_intl_cover_metadata(raw_page.blocks, doc_meta)
+            # Keep international covers in facsimile mode to preserve exact ISO/IEC layout rather than Chinese GB template
+            is_cover = False
 
     display_page_num: Optional[str] = None
     section_kind = "cover" if is_cover else ("back_matter" if is_back_cover else "body")
     blocks_ir: list[BlockIR] = []
     figures_dir = project_dir / "figures"
 
-    # Sort raw blocks top-to-bottom, left-to-right as reading-order safeguard
-    ordered_raw = sorted(raw_page.blocks, key=lambda b: (round(b.bbox.y0, 3), round(b.bbox.x0, 3)))
+    # Sort raw blocks using XY-Cut multi-column reading order (handles both single-col & multi-col pages)
+    ordered_raw = sort_blocks_reading_order(raw_page.blocks)
 
     fig_seq = 0
     for idx, rb in enumerate(ordered_raw):
@@ -704,7 +748,12 @@ def structure_parsed_page(
         else "",
         section_kind=section_kind,  # type: ignore[arg-type]
         display_page_num=display_page_num,
-        show_header_footer=(not is_cover) and (not is_back_cover) and (not is_blank_page),
+        show_header_footer=(
+            (document_profile != "general_doc")
+            and (not is_cover)
+            and (not is_back_cover)
+            and (not is_blank_page)
+        ),
         layout_mode=PageLayoutMode.COVER if is_cover else PageLayoutMode.FACSIMILE,
         blocks=blocks_ir,
         status="parsed",

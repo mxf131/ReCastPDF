@@ -87,6 +87,39 @@ def render_pdf_bytes_to_png(pdf_bytes: bytes, target_width: int = 1240) -> bytes
         return pix.tobytes("png")
 
 
+def render_formula_preview_png(
+    latex_expr: str,
+    project_dir: Path,
+    package_cache_path: Optional[Path] = None,
+) -> bytes:
+    """Compile a single LaTeX/chemical formula via offline MiTeX into a compact high-DPI PNG."""
+    from app.pipeline.gbt_structurer import normalize_formula
+    from app.pipeline.math_cleaner import sanitize_latex_for_mitex
+    from app.renderer.typst_generator import escape_typst_string
+
+    norm, _ = normalize_formula(latex_expr)
+    clean = sanitize_latex_for_mitex(norm)
+    if not clean:
+        raise ValueError("公式内容为空")
+
+    src = (
+        '#import "@preview/mitex:0.2.7": *\n'
+        '#set page(width: auto, height: auto, margin: 6pt, fill: white)\n'
+        '#set text(size: 13pt)\n'
+        f'#mitex("{escape_typst_string(clean)}")\n'
+    )
+    pdf_bytes = _compile_typst_source(
+        src,
+        project_dir=project_dir,
+        temp_name="_formula_preview.typ",
+        package_cache_path=package_cache_path,
+    )
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+        page = doc[0]
+        pix = page.get_pixmap(matrix=fitz.Matrix(2.6, 2.6), alpha=False)
+        return pix.tobytes("png")
+
+
 def compute_overlay_alignment_score(clean_scan_bgr: np.ndarray, preview_png_bytes: bytes) -> float:
     """Compute soft ink overlap IoU [0..1] between scanned page ink and reconstructed vector PDF ink."""
     arr = np.frombuffer(preview_png_bytes, dtype=np.uint8)

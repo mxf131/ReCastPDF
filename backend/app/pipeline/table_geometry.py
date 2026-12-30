@@ -250,10 +250,17 @@ def analyze_table_geometry(
     mm_per_px = page_height_mm / float(max(1, page_h_px))
     if h_grid_verified:
         table.row_heights_mm = [round((ys[r + 1] - ys[r]) * mm_per_px, 2) for r in range(num_rows)]
+        # Measure exact gap from block top (which may include caption) to the first horizontal gridline
+        pad_px = 6
+        grid_offset_px = max(0, ys[0] - pad_px)
+        table.grid_top_offset_mm = round(grid_offset_px * mm_per_px, 2) if grid_offset_px > 4 else 0.0
     else:
         top_y, bot_y = ys[0], ys[-1]
         ys = [int(round(top_y + (bot_y - top_y) * r / float(num_rows))) for r in range(num_rows + 1)]
         table.row_heights_mm = [round((ys[r + 1] - ys[r]) * mm_per_px, 2) for r in range(num_rows)]
+        if len(h_rows_hit) > 0:
+            grid_offset_px = max(0, int(ys[0]) - 6)
+            table.grid_top_offset_mm = round(grid_offset_px * mm_per_px, 2) if grid_offset_px > 4 else 0.0
 
     # Check if outer left/right borders are genuinely missing (only when vertical grid is verified!)
     if v_grid_verified:
