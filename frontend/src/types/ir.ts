@@ -53,6 +53,7 @@ export interface InlineSpanIR {
   subscript: boolean;
   color_hex: string | null;
   is_latin: boolean;
+  is_math?: boolean;
 }
 
 export interface LineIR {
@@ -82,6 +83,9 @@ export interface PreprocessOptions {
   remove_gray_watermark: boolean;
   remove_red_stamp: boolean;
   auto_vectorize_line_art: boolean;
+  photo_enhance?: boolean;
+  use_native_text_layer?: boolean;
+  document_profile?: "cn_standard" | "intl_standard" | "general_doc";
 }
 
 export interface StandardMeta {
@@ -216,6 +220,7 @@ export interface ProjectSummary {
   total_logical_pages: number;
   completed_pages: number;
   anomaly_pages: number;
+  error_pages?: number;
   preprocess_options: PreprocessOptions;
   meta: StandardMeta;
   exported_pdf_rel: string | null;
@@ -273,6 +278,9 @@ export interface FontsInfo {
     size_mb: number;
     device: string;
     retraining: boolean;
+    epoch?: number;
+    total_epochs?: number;
+    current_metrics?: Record<string, number>;
     last_error: string | null;
     metrics: Record<string, number | string>;
   };

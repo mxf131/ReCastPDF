@@ -7,6 +7,7 @@ interface Props {
   projectId: string;
   pageIndex: number;
   previewRev: number;
+  forceRefresh?: boolean;
   blocks: BlockIR[];
   anomalies: AnomalyFlag[];
   selectedBlockId: string | null;
@@ -18,6 +19,7 @@ export const OverlayDiffPane: React.FC<Props> = ({
   projectId,
   pageIndex,
   previewRev,
+  forceRefresh = false,
   blocks,
   anomalies,
   selectedBlockId,
@@ -97,7 +99,7 @@ export const OverlayDiffPane: React.FC<Props> = ({
     let cancelled = false;
     setLoading(true);
     const scanUrl = api.pageImageUrl(projectId, pageIndex, "clean");
-    const vecUrl = api.pagePreviewPngUrl(projectId, pageIndex, previewRev, previewRev > 0);
+    const vecUrl = api.pagePreviewPngUrl(projectId, pageIndex, previewRev, forceRefresh);
 
     const loadImg = (url: string) =>
       new Promise<HTMLImageElement>((resolve, reject) => {
@@ -137,7 +139,7 @@ export const OverlayDiffPane: React.FC<Props> = ({
     return () => {
       cancelled = true;
     };
-  }, [projectId, pageIndex, previewRev]);
+  }, [projectId, pageIndex, previewRev, forceRefresh]);
 
   useEffect(() => {
     redraw();

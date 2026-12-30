@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { CheckCircle2, Cpu, Loader2, PlugZap, Trash2, Type, Upload, X } from "lucide-react";
+import { CheckCircle2, Cpu, HardDrive, Loader2, PlugZap, Trash2, Type, Upload, X } from "lucide-react";
 import { api } from "../api/client";
 import type { CloudPreset, FontSlotMapping, FontsInfo, RuntimeSettings } from "../types/ir";
 
@@ -9,11 +9,15 @@ interface Props {
 }
 
 export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
-  const [tab, setTab] = useState<"engine" | "fonts">("engine");
+  const [tab, setTab] = useState<"engine" | "fonts" | "storage">("engine");
   const [settings, setSettings] = useState<RuntimeSettings | null>(null);
   const [presets, setPresets] = useState<CloudPreset[]>([]);
   const [fontsInfo, setFontsInfo] = useState<FontsInfo | null>(null);
   const [slotDraft, setSlotDraft] = useState<FontSlotMapping | null>(null);
+  const [storageInfo, setStorageInfo] = useState<Awaited<ReturnType<typeof api.getStorageStats>> | null>(null);
+  const [cleanOpts, setCleanOpts] = useState({ clean_work: true, clean_previews: false, clean_tmp_cache: true });
+  const [cleaning, setCleaning] = useState(false);
+  const [cleanMsg, setCleanMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [uploadingFont, setUploadingFont] = useState(false);
@@ -27,9 +31,15 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
     setSlotDraft(info.slot_mapping);
   };
 
+  const loadStorage = async () => {
+    const info = await api.getStorageStats();
+    setStorageInfo(info);
+  };
+
   useEffect(() => {
     if (!open) return;
     setTestMsg(null);
+    setCleanMsg(null);
     setError(null);
     api
       .getSettings()
@@ -39,7 +49,16 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
       })
       .catch((e) => setError(String(e)));
     loadFonts().catch((e) => setError(String(e)));
+    loadStorage().catch(() => {});
   }, [open]);
+
+  useEffect(() => {
+    if (!open || !fontsInfo?.classifier.retraining) return;
+    const timer = window.setInterval(() => {
+      loadFonts().catch(() => {});
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [open, fontsInfo?.classifier.retraining]);
 
   if (!open) return null;
 
@@ -110,6 +129,15 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
               onClick={() => setTab("fonts")}
             >
               <Type size={14} /> 字体库与印刷槽位映射
+            </button>
+            <button
+              className={`btn btn-sm ${tab === "storage" ? "btn-active" : ""}`}
+              onClick={() => {
+                setTab("storage");
+                loadStorage().catch(() => {});
+              }}
+            >
+              <HardDrive size={14} /> 磁盘空间与维护
             </button>
           </div>
           <button className="btn btn-sm" onClick={onClose}>
@@ -355,7 +383,14 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
             <div className="card" style={{ padding: 12, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <div style={{ fontSize: 12.5 }}>
                 <strong>本地 PyTorch 印刷字体分类器：</strong>
-                {fontsInfo.classifier.trained ? (
+                {fontsInfo.classifier.retraining ? (
+                  <span style={{ color: "var(--primary)" }}>
+                    正在微调中 · Epoch {fontsInfo.classifier.epoch ?? 0}/{fontsInfo.classifier.total_epochs ?? 16}
+                    {fontsInfo.classifier.current_metrics?.val_family_acc
+                      ? ` · 当前字体准确率 ${Math.round(fontsInfo.classifier.current_metrics.val_family_acc * 100)}%`
+                      : ""}
+                  </span>
+                ) : fontsInfo.classifier.trained ? (
                   <span style={{ color: "var(--success)" }}>
                     已就绪 ({fontsInfo.classifier.size_mb} MB · {fontsInfo.classifier.device})
                     {fontsInfo.classifier.metrics?.val_family_acc
@@ -367,6 +402,11 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
                 ) : (
                   <span style={{ color: "var(--warn)" }}>尚未训练（当前使用启发式回退）</span>
                 )}
+                {fontsInfo.classifier.last_error && (
+                  <div style={{ color: "var(--danger)", marginTop: 4 }}>
+                    上次训练出错：{fontsInfo.classifier.last_error}
+                  </div>
+                )}
               </div>
               <button
                 className="btn btn-sm"
@@ -376,6 +416,104 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
                 {fontsInfo.classifier.retraining ? "GPU 训练中..." : "用当前字库重新微调"}
               </button>
             </div>
+          </div>
+        )}
+
+        {tab === "storage" && storageInfo && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
+              <div className="card" style={{ padding: 10, textAlign: "center" }}>
+                <div style={{ fontSize: 12, color: "var(--text-muted)" }}>运行期缓存 (.cache)</div>
+                <div style={{ fontSize: 18, fontWeight: 700 }}>{storageInfo.cache_total_mb} MB</div>
+              </div>
+              <div className="card" style={{ padding: 10, textAlign: "center" }}>
+                <div style={{ fontSize: 12, color: "var(--text-muted)" }}>项目总占用 (data/projects)</div>
+                <div style={{ fontSize: 18, fontWeight: 700 }}>{storageInfo.projects_total_mb} MB</div>
+              </div>
+              <div className="card" style={{ padding: 10, textAlign: "center" }}>
+                <div style={{ fontSize: 12, color: "var(--text-muted)" }}>可安全释放临时文件</div>
+                <div style={{ fontSize: 18, fontWeight: 700, color: "var(--success)" }}>
+                  {storageInfo.reclaimable_mb} MB
+                </div>
+              </div>
+            </div>
+
+            <div className="card" style={{ padding: 12 }}>
+              <div style={{ fontWeight: 700, marginBottom: 8 }}>一键安全清理</div>
+              <div style={{ display: "flex", gap: 14, flexWrap: "wrap", marginBottom: 10 }}>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={cleanOpts.clean_work}
+                    onChange={(e) => setCleanOpts({ ...cleanOpts, clean_work: e.target.checked })}
+                  />
+                  清理已完成项目的临时批次文件 (work/)
+                </label>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={cleanOpts.clean_tmp_cache}
+                    onChange={(e) => setCleanOpts({ ...cleanOpts, clean_tmp_cache: e.target.checked })}
+                  />
+                  清理 .cache/tmp 临时目录
+                </label>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={cleanOpts.clean_previews}
+                    onChange={(e) => setCleanOpts({ ...cleanOpts, clean_previews: e.target.checked })}
+                  />
+                  清空单页预览缓存 (preview/)
+                </label>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <button
+                  className="btn btn-sm btn-warn"
+                  disabled={cleaning}
+                  onClick={async () => {
+                    setCleaning(true);
+                    setCleanMsg(null);
+                    try {
+                      const res = await api.runStorageCleanup(cleanOpts);
+                      setCleanMsg(`清理完成：共释放 ${res.freed_mb} MB（涉及 ${res.cleaned_projects} 个项目）`);
+                      await loadStorage();
+                    } catch (e) {
+                      setError(e instanceof Error ? e.message : String(e));
+                    } finally {
+                      setCleaning(false);
+                    }
+                  }}
+                >
+                  <Trash2 size={13} /> {cleaning ? "清理中..." : "立即执行清理"}
+                </button>
+                {cleanMsg && <span style={{ fontSize: 12.5, color: "var(--success)" }}>{cleanMsg}</span>}
+              </div>
+            </div>
+
+            {storageInfo.projects.length > 0 && (
+              <div className="card" style={{ padding: 10, maxHeight: 190, overflowY: "auto" }}>
+                <div style={{ fontWeight: 700, fontSize: 12.5, marginBottom: 6 }}>各项目空间分布</div>
+                {storageInfo.projects.map((p) => (
+                  <div
+                    key={p.id}
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      fontSize: 12,
+                      padding: "4px 0",
+                      borderBottom: "1px solid var(--border)",
+                    }}
+                  >
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 260 }}>
+                      {p.name}
+                    </span>
+                    <span style={{ color: "var(--text-muted)" }}>
+                      总计 <strong>{p.total_mb} MB</strong>（work {p.work_mb} / pages {p.pages_mb} / preview {p.preview_mb}）
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 

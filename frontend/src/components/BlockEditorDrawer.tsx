@@ -1,8 +1,11 @@
-import React, { useState } from "react";
-import { Image as ImageIcon, Loader2, Paintbrush, Save, Sparkles, Trash2, X } from "lucide-react";
-import type { BlockIR, BlockType, FontSlot, PageIR, StandardMeta, TableCell, TextStyle } from "../types/ir";
+import React, { useEffect, useState } from "react";
+import { ArrowDown, ArrowUp, Image as ImageIcon, Loader2, Paintbrush, Save, Sparkles, Trash2, X } from "lucide-react";
+import type { BlockIR, BlockType, FontSlot, PageIR, StandardMeta, TextStyle } from "../types/ir";
+import { FormulaEditor } from "./FormulaEditor";
+import { TableEditor } from "./TableEditor";
 
 interface Props {
+  projectId: string;
   page: PageIR;
   meta: StandardMeta;
   selectedBlock: BlockIR | null;
@@ -12,11 +15,13 @@ interface Props {
   onClose: () => void;
   onSaveBlock: (updatedBlock: BlockIR) => void;
   onDeleteBlock: (blockId: string) => void;
+  onMoveBlockOrder?: (blockId: string, delta: -1 | 1) => void;
   onRefineBlock: (block: BlockIR) => void;
   onReextractFigure: (blockId: string, autoVectorize: boolean) => void;
   onSaveMeta: (updatedMeta: StandardMeta) => void;
   onRefineCover: () => void;
   onApplyStyleBrush: (scope: "page" | "document", block: BlockIR) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 const DEFAULT_STYLE: TextStyle = {
@@ -44,6 +49,7 @@ const FONT_SLOT_OPTIONS: [FontSlot, string][] = [
 ];
 
 export const BlockEditorDrawer: React.FC<Props> = ({
+  projectId,
   page,
   meta,
   selectedBlock,
@@ -53,18 +59,25 @@ export const BlockEditorDrawer: React.FC<Props> = ({
   onClose,
   onSaveBlock,
   onDeleteBlock,
+  onMoveBlockOrder,
   onRefineBlock,
   onReextractFigure,
   onSaveMeta,
   onRefineCover,
   onApplyStyleBrush,
+  onDirtyChange,
 }) => {
   const [draftMeta, setDraftMeta] = useState<StandardMeta>(meta);
   const [draftBlock, setDraftBlock] = useState<BlockIR | null>(selectedBlock);
-  const [tableEditMode, setTableEditMode] = useState<"grid" | "html">("grid");
   const [showLineDetails, setShowLineDetails] = useState<boolean>(false);
+  const [isDirty, setIsDirty] = useState<boolean>(false);
 
-  React.useEffect(() => {
+  const markDirty = (val: boolean) => {
+    setIsDirty(val);
+    onDirtyChange?.(val);
+  };
+
+  useEffect(() => {
     if (selectedBlock) {
       const cloned: BlockIR = JSON.parse(JSON.stringify(selectedBlock));
       if (!cloned.style) cloned.style = { ...DEFAULT_STYLE };
@@ -74,18 +87,44 @@ export const BlockEditorDrawer: React.FC<Props> = ({
     } else {
       setDraftBlock(null);
     }
+    markDirty(false);
   }, [selectedBlock]);
 
-  React.useEffect(() => {
+  useEffect(() => {
     setDraftMeta(meta);
+    markDirty(false);
   }, [meta]);
+
+  // Ctrl+S inside drawer saves current block or cover metadata
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        if (saving) return;
+        if (draftBlock) {
+          onSaveBlock(draftBlock);
+          markDirty(false);
+        } else {
+          onSaveMeta(draftMeta);
+          markDirty(false);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [draftBlock, draftMeta, saving, onSaveBlock, onSaveMeta]);
+
+  const editBlock = (next: BlockIR) => {
+    setDraftBlock(next);
+    markDirty(true);
+  };
 
   // Cover / Header Metadata Mode when no specific block is selected
   if (!draftBlock) {
     return (
       <div className="editor-drawer">
         <div className="pane-header">
-          <strong>标准封面与页眉元数据</strong>
+          <strong>标准封面与页眉元数据 {isDirty ? "· 未保存" : ""}</strong>
           <div style={{ display: "flex", gap: 6 }}>
             <button className="btn btn-sm btn-warn" onClick={onRefineCover} disabled={refining}>
               {refining ? <Loader2 size={13} /> : <Sparkles size={13} />} AI 识封面
@@ -114,7 +153,10 @@ export const BlockEditorDrawer: React.FC<Props> = ({
               <input
                 className="input"
                 value={draftMeta[field]}
-                onChange={(e) => setDraftMeta({ ...draftMeta, [field]: e.target.value })}
+                onChange={(e) => {
+                  setDraftMeta({ ...draftMeta, [field]: e.target.value });
+                  markDirty(true);
+                }}
               />
             </div>
           ))}
@@ -124,11 +166,21 @@ export const BlockEditorDrawer: React.FC<Props> = ({
               className="textarea"
               style={{ minHeight: 68 }}
               value={draftMeta.issuing_body}
-              onChange={(e) => setDraftMeta({ ...draftMeta, issuing_body: e.target.value })}
+              onChange={(e) => {
+                setDraftMeta({ ...draftMeta, issuing_body: e.target.value });
+                markDirty(true);
+              }}
             />
           </div>
-          <button className="btn btn-primary" onClick={() => onSaveMeta(draftMeta)} disabled={saving}>
-            <Save size={14} /> {saving ? "保存中..." : "保存封面并刷新预览"}
+          <button
+            className="btn btn-primary"
+            onClick={() => {
+              onSaveMeta(draftMeta);
+              markDirty(false);
+            }}
+            disabled={saving}
+          >
+            <Save size={14} /> {saving ? "保存中..." : "保存封面并刷新预览 (Ctrl+S)"}
           </button>
         </div>
       </div>
@@ -137,12 +189,11 @@ export const BlockEditorDrawer: React.FC<Props> = ({
 
   const updateBlockStyle = (patch: Partial<TextStyle>) => {
     const nextStyle = { ...draftBlock.style, ...patch };
-    // Propagate block-level style edits down to its constituent lines for immediate consistency
     const nextLines = draftBlock.lines.map((ln) => ({
       ...ln,
       style: { ...ln.style, ...patch },
     }));
-    setDraftBlock({ ...draftBlock, style: nextStyle, lines: nextLines });
+    editBlock({ ...draftBlock, style: nextStyle, lines: nextLines });
   };
 
   const updateLineText = (idx: number, newText: string) => {
@@ -150,34 +201,48 @@ export const BlockEditorDrawer: React.FC<Props> = ({
       i === idx ? { ...ln, text: newText, spans: [] } : ln
     );
     const mergedText = nextLines.map((l) => l.text).join("\n");
-    setDraftBlock({ ...draftBlock, lines: nextLines, text: mergedText });
-  };
-
-  const updateTableCell = (rIdx: number, cIdx: number, value: string) => {
-    if (!draftBlock.table) return;
-    const rows: TableCell[][] = draftBlock.table.rows.map((row, r) =>
-      row.map((cell, c) => (r === rIdx && c === cIdx ? { ...cell, text: value } : cell))
-    );
-    setDraftBlock({
-      ...draftBlock,
-      table: { ...draftBlock.table, rows },
-    });
+    editBlock({ ...draftBlock, lines: nextLines, text: mergedText });
   };
 
   const isTextBlock = !["table", "figure", "formula", "header_footer"].includes(draftBlock.type);
+  const blockIdx = page.blocks.findIndex((b) => b.id === draftBlock.id);
 
   return (
     <div className="editor-drawer">
       <div className="pane-header">
-        <strong>块级修订 · {draftBlock.id}</strong>
-        <div style={{ display: "flex", gap: 6 }}>
+        <strong>
+          块级修订 · {draftBlock.id} {isDirty ? "●" : ""}
+        </strong>
+        <div style={{ display: "flex", gap: 4 }}>
+          {onMoveBlockOrder && (
+            <>
+              <button
+                className="btn btn-sm"
+                style={{ padding: "3px 5px" }}
+                disabled={blockIdx <= 0}
+                title="阅读顺序上移"
+                onClick={() => onMoveBlockOrder(draftBlock.id, -1)}
+              >
+                <ArrowUp size={12} />
+              </button>
+              <button
+                className="btn btn-sm"
+                style={{ padding: "3px 5px" }}
+                disabled={blockIdx < 0 || blockIdx >= page.blocks.length - 1}
+                title="阅读顺序下移"
+                onClick={() => onMoveBlockOrder(draftBlock.id, 1)}
+              >
+                <ArrowDown size={12} />
+              </button>
+            </>
+          )}
           <button
             className="btn btn-sm btn-warn"
             onClick={() => onRefineBlock(draftBlock)}
             disabled={refining}
             title="裁剪该红框发送给云端多模态 API 精修"
           >
-            {refining ? <Loader2 size={13} /> : <Sparkles size={13} />} AI 精修此块
+            {refining ? <Loader2 size={13} /> : <Sparkles size={13} />} AI 精修
           </button>
           <button className="btn btn-sm" onClick={onClose}>
             <X size={13} />
@@ -192,7 +257,7 @@ export const BlockEditorDrawer: React.FC<Props> = ({
             <select
               className="select"
               value={draftBlock.type}
-              onChange={(e) => setDraftBlock({ ...draftBlock, type: e.target.value as BlockType })}
+              onChange={(e) => editBlock({ ...draftBlock, type: e.target.value as BlockType })}
             >
               <option value="heading">章节标题 (生成书签)</option>
               <option value="paragraph">正文段落</option>
@@ -211,7 +276,7 @@ export const BlockEditorDrawer: React.FC<Props> = ({
               className="select"
               value={draftBlock.render_flow}
               onChange={(e) =>
-                setDraftBlock({
+                editBlock({
                   ...draftBlock,
                   render_flow: e.target.value as "line_locked" | "block_flow",
                 })
@@ -342,7 +407,7 @@ export const BlockEditorDrawer: React.FC<Props> = ({
               <select
                 className="select"
                 value={draftBlock.heading_level ?? 1}
-                onChange={(e) => setDraftBlock({ ...draftBlock, heading_level: Number(e.target.value) })}
+                onChange={(e) => editBlock({ ...draftBlock, heading_level: Number(e.target.value) })}
               >
                 <option value={1}>1 级（章 / 附录）</option>
                 <option value={2}>2 级（x.x）</option>
@@ -355,163 +420,51 @@ export const BlockEditorDrawer: React.FC<Props> = ({
               <input
                 className="input"
                 value={draftBlock.clause_number || ""}
-                onChange={(e) => setDraftBlock({ ...draftBlock, clause_number: e.target.value || null })}
+                onChange={(e) => editBlock({ ...draftBlock, clause_number: e.target.value || null })}
               />
             </div>
           </div>
         )}
 
         {draftBlock.type === "formula" && (
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-            <div>
-              <label className="field-label">公式类型</label>
-              <select
-                className="select"
-                value={draftBlock.formula_kind}
-                onChange={(e) =>
-                  setDraftBlock({ ...draftBlock, formula_kind: e.target.value as "math" | "chemical" })
-                }
-              >
-                <option value="math">数学 / 公差公式</option>
-                <option value="chemical">化学方程式</option>
-              </select>
+          <>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+              <div>
+                <label className="field-label">公式类型</label>
+                <select
+                  className="select"
+                  value={draftBlock.formula_kind}
+                  onChange={(e) =>
+                    editBlock({ ...draftBlock, formula_kind: e.target.value as "math" | "chemical" })
+                  }
+                >
+                  <option value="math">数学 / 公差公式</option>
+                  <option value="chemical">化学方程式</option>
+                </select>
+              </div>
+              <div>
+                <label className="field-label">右侧公式编号</label>
+                <input
+                  className="input"
+                  placeholder="如 (1)"
+                  value={draftBlock.formula_number || ""}
+                  onChange={(e) => editBlock({ ...draftBlock, formula_number: e.target.value || null })}
+                />
+              </div>
             </div>
-            <div>
-              <label className="field-label">右侧公式编号</label>
-              <input
-                className="input"
-                placeholder="如 (1)"
-                value={draftBlock.formula_number || ""}
-                onChange={(e) => setDraftBlock({ ...draftBlock, formula_number: e.target.value || null })}
-              />
-            </div>
-          </div>
+            <FormulaEditor
+              projectId={projectId}
+              value={draftBlock.text}
+              onChange={(nextLatex) => editBlock({ ...draftBlock, text: nextLatex })}
+            />
+          </>
         )}
 
         {draftBlock.type === "table" && draftBlock.table && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            <div>
-              <label className="field-label">表题（如 表 1 或 表 1（续））</label>
-              <input
-                className="input"
-                value={draftBlock.table.caption}
-                onChange={(e) =>
-                  setDraftBlock({ ...draftBlock, table: { ...draftBlock.table!, caption: e.target.value } })
-                }
-              />
-            </div>
-
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-              <div>
-                <label className="field-label">表格渲染方式</label>
-                <select
-                  className="select"
-                  value={draftBlock.table.render_as_figure ? "figure" : "vector"}
-                  onChange={(e) =>
-                    setDraftBlock({
-                      ...draftBlock,
-                      table: { ...draftBlock.table!, render_as_figure: e.target.value === "figure" },
-                    })
-                  }
-                >
-                  <option value="vector">视觉几何矢量表格（默认）</option>
-                  <option value="figure" disabled={!draftBlock.table.fallback_figure}>
-                    异形表清洗底图/SVG 兜底
-                  </option>
-                </select>
-              </div>
-              <div>
-                <label className="field-label">边框线型基调</label>
-                <select
-                  className="select"
-                  value={draftBlock.table.style}
-                  onChange={(e) =>
-                    setDraftBlock({
-                      ...draftBlock,
-                      table: { ...draftBlock.table!, style: e.target.value as "grid" | "three_line" },
-                    })
-                  }
-                >
-                  <option value="grid">全框线表</option>
-                  <option value="three_line">三线表/开放侧边</option>
-                </select>
-              </div>
-            </div>
-
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 4 }}>
-              <button
-                className={`btn btn-sm ${tableEditMode === "grid" ? "btn-active" : ""}`}
-                onClick={() => setTableEditMode("grid")}
-              >
-                表格网格
-              </button>
-              <button
-                className={`btn btn-sm ${tableEditMode === "html" ? "btn-active" : ""}`}
-                onClick={() => setTableEditMode("html")}
-              >
-                HTML 源码
-              </button>
-            </div>
-
-            {tableEditMode === "grid" && draftBlock.table.rows.length > 0 ? (
-              <div style={{ overflowX: "auto", maxHeight: 220, border: "1px solid var(--border)", borderRadius: 6 }}>
-                <table className="mini-table-editor">
-                  <tbody>
-                    {draftBlock.table.rows.map((row, rIdx) => (
-                      <tr key={rIdx}>
-                        {row.map((cell, cIdx) => (
-                          <td
-                            key={cIdx}
-                            rowSpan={cell.rowspan}
-                            colSpan={cell.colspan}
-                            style={{ background: cell.bg_color_hex || (cell.is_header ? "#f1f5f9" : "#fff") }}
-                          >
-                            <input
-                              value={cell.text}
-                              onChange={(e) => updateTableCell(rIdx, cIdx, e.target.value)}
-                            />
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            ) : (
-              <textarea
-                className="textarea mono"
-                style={{ minHeight: 150 }}
-                value={draftBlock.table.html}
-                onChange={(e) =>
-                  setDraftBlock({
-                    ...draftBlock,
-                    table: { ...draftBlock.table!, html: e.target.value, rows: [] },
-                  })
-                }
-              />
-            )}
-
-            <div>
-              <label className="field-label">表注（每行一条）</label>
-              <textarea
-                className="textarea"
-                style={{ minHeight: 50 }}
-                value={draftBlock.table.notes.join("\n")}
-                onChange={(e) =>
-                  setDraftBlock({
-                    ...draftBlock,
-                    table: {
-                      ...draftBlock.table!,
-                      notes: e.target.value
-                        .split("\n")
-                        .map((s) => s.trim())
-                        .filter(Boolean),
-                    },
-                  })
-                }
-              />
-            </div>
-          </div>
+          <TableEditor
+            table={draftBlock.table}
+            onChange={(nextTable) => editBlock({ ...draftBlock, table: nextTable })}
+          />
         )}
 
         {draftBlock.type === "figure" && draftBlock.figure && (
@@ -522,7 +475,7 @@ export const BlockEditorDrawer: React.FC<Props> = ({
                 className="input"
                 value={draftBlock.figure.caption}
                 onChange={(e) =>
-                  setDraftBlock({
+                  editBlock({
                     ...draftBlock,
                     text: e.target.value,
                     figure: { ...draftBlock.figure!, caption: e.target.value },
@@ -536,7 +489,7 @@ export const BlockEditorDrawer: React.FC<Props> = ({
                 className="select"
                 value={draftBlock.figure.render_mode}
                 onChange={(e) =>
-                  setDraftBlock({
+                  editBlock({
                     ...draftBlock,
                     figure: {
                       ...draftBlock.figure!,
@@ -557,13 +510,13 @@ export const BlockEditorDrawer: React.FC<Props> = ({
               onClick={() => onReextractFigure(draftBlock.id, true)}
               disabled={saving}
             >
-              <ImageIcon size={13} /> 重新裁切清洗并尝试生成 SVG
+              <ImageIcon size={13} /> 按当前红框重新裁切清洗并尝试生成 SVG
             </button>
           </div>
         )}
 
         {/* Line-by-Line Editing vs Full Block Text */}
-        {draftBlock.type !== "table" && draftBlock.type !== "figure" && (
+        {draftBlock.type !== "table" && draftBlock.type !== "figure" && draftBlock.type !== "formula" && (
           <div>
             {draftBlock.lines.length > 0 && draftBlock.render_flow === "line_locked" && (
               <div style={{ marginBottom: 8 }}>
@@ -596,22 +549,29 @@ export const BlockEditorDrawer: React.FC<Props> = ({
             )}
 
             <label className="field-label">
-              {draftBlock.type === "formula"
-                ? "LaTeX / 化学式源码（支持 \\ce{...} 自动转 MiTeX）"
-                : "完整文本内容（若需大幅改写，建议上方切为“块内自然换行”）"}
+              完整文本内容（多行块修改此处将自动切换为“块内自然换行”以立即生效）
             </label>
             <textarea
-              className={`textarea ${draftBlock.type === "formula" || draftBlock.type === "code" ? "mono" : ""}`}
+              className={`textarea ${draftBlock.type === "code" ? "mono" : ""}`}
               style={{ minHeight: 110 }}
               value={draftBlock.text}
               onChange={(e) => {
                 const nextText = e.target.value;
-                // Keep single-line LineIR synchronized on simple text edits
-                const nextLines =
-                  draftBlock.lines.length === 1
-                    ? [{ ...draftBlock.lines[0], text: nextText, spans: [] }]
-                    : draftBlock.lines;
-                setDraftBlock({ ...draftBlock, text: nextText, lines: nextLines });
+                if (draftBlock.lines.length === 1) {
+                  editBlock({
+                    ...draftBlock,
+                    text: nextText,
+                    lines: [{ ...draftBlock.lines[0], text: nextText, spans: [] }],
+                  });
+                } else if (draftBlock.lines.length > 1 && draftBlock.render_flow === "line_locked") {
+                  editBlock({
+                    ...draftBlock,
+                    text: nextText,
+                    render_flow: "block_flow",
+                  });
+                } else {
+                  editBlock({ ...draftBlock, text: nextText });
+                }
               }}
             />
           </div>
@@ -621,8 +581,15 @@ export const BlockEditorDrawer: React.FC<Props> = ({
           <button className="btn btn-sm btn-danger" onClick={() => onDeleteBlock(draftBlock.id)}>
             <Trash2 size={13} /> 删除此块
           </button>
-          <button className="btn btn-primary" onClick={() => onSaveBlock(draftBlock)} disabled={saving}>
-            <Save size={14} /> {saving ? "保存并重编译..." : "保存并秒级预览"}
+          <button
+            className="btn btn-primary"
+            onClick={() => {
+              onSaveBlock(draftBlock);
+              markDirty(false);
+            }}
+            disabled={saving}
+          >
+            <Save size={14} /> {saving ? "保存中..." : "保存预览 (Ctrl+S)"}
           </button>
         </div>
       </div>
